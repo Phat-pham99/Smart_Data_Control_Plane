@@ -179,6 +179,7 @@ def admit(
     if not key.strip():
         raise AdmissionError(422, "Idempotency-Key cannot be blank")
     settings = get_settings()
+    created_job: Job | None = None
     with object_lock(db.get_bind(), object_id, settings.object_lock_wait_seconds):
         obj = db.get(StorageObject, object_id, populate_existing=True)
         if obj is None:
@@ -238,7 +239,11 @@ def admit(
             if existing is None:
                 raise AdmissionError(409, "Object already has an in-flight job") from None
             return existing, False
-        return job, True
+        created_job = job
+    from app.notifications import publish_outbox_for_job
+
+    publish_outbox_for_job(created_job.id)
+    return created_job, True
 
 
 def enqueue_candidates(db: Session, policy: PolicyRef, limit: int) -> list[dict]:
@@ -398,7 +403,7 @@ def retry(db: Session, job_id: uuid.UUID, key: str, reason: str) -> Job:
             for name in ("source_bucket", "source_key", "destination_bucket", "destination_key")
         }
         try:
-            return _enqueue(
+            replacement = _enqueue(
                 db,
                 obj,
                 original.job_type,
@@ -418,3 +423,7 @@ def retry(db: Session, job_id: uuid.UUID, key: str, reason: str) -> Job:
             raise AdmissionError(
                 409, "Job was retried or the object gained in-flight work"
             ) from None
+    from app.notifications import publish_outbox_for_job
+
+    publish_outbox_for_job(replacement.id)
+    return replacement
