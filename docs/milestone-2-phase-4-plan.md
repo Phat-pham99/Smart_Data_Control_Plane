@@ -20,7 +20,7 @@ Out of scope: metrics and dashboards, multiple workers, broker dead-letter queue
 
 ## Decisions
 
-These choices are proposed. Confirm or change them before implementation.
+Implementation follows these choices. Revisit only if integration evidence shows they are unsuitable.
 
 | Topic | Proposal |
 |---|---|
@@ -73,6 +73,10 @@ Deterministic test commands:
 - `docker-compose.yml`: give the worker `REDIS_URL`, but do not make it depend on Redis being healthy. Correctness must not require Redis to start.
 - API readiness keeps reporting Redis as a diagnostic only.
 
+## Implementation Status
+
+Implemented: compact versioned event validation, bounded Redis clients, post-commit API publication, leased outbox relay, reconnecting subscriber, bounded/deduplicating hints routed through `execute_job`, and independent PostgreSQL polling. Focused notification tests cover payload validation, settings bounds, lease-before-publish, publish failure scheduling, queue bounds/deduplication, and malformed-message rejection. Real-stack failure injection and pickup-latency measurement remain Phase 5 evidence work; this phase is not considered fully verified until the integration gate below runs with `RUN_INTEGRATION=1`.
+
 ## Test Matrix
 
 Unit tests use a fake Redis client and an injected clock. Integration tests use the real Redis container where noted. Redis outages are simulated with an unreachable URL inside the test suite; the real `docker compose stop/start redis` runs in the Phase 5 script.
@@ -104,6 +108,5 @@ Measurement, not a benchmark: pickup latency (admission commit to claim) at p50 
 
 ## Open Questions
 
-1. Should the API publish right after commit (proposed), or should only the worker relay publish, accepting less benefit?
-2. Should the poll interval stay at 2 s after Phase 4, or be raised based on the measurement?
-3. Is a 200 ms Redis timeout acceptable latency for an admission request during a Redis outage?
+1. Should the poll interval stay at 2 s after Phase 4, or be raised based on the measurement?
+2. Is a 200 ms Redis timeout acceptable latency for an admission request during a Redis outage?

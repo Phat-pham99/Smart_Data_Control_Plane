@@ -112,7 +112,7 @@ A production-inspired reference project for application-aware object lifecycle g
 
 **Storage direction:** The MVP is designed to use MinIO for local development, integration tests, and demonstrations. A future production-ready version should use **Amazon S3 for globally accessed, terabyte-scale object data**.
 
-**Current status: verified catalog ingestion, locally tested.** Upload initiation/completion, streamed SHA-256 verification, metadata discovery, download, access recording, and restart persistence work against PostgreSQL and MinIO. Milestone 2 is in progress: policy-guarded archive/restore requests are executed by a PostgreSQL-polling worker that verifies bytes before any delete; Redis Pub/Sub hints and the Milestone 2 evidence report are still planned. Reconciliation and benchmarks remain planned. This is not a production-ready service.
+**Current status: Milestone 2 lifecycle implementation, locally tested.** Upload initiation/completion, streamed SHA-256 verification, metadata discovery, download, access recording, and restart persistence work against PostgreSQL and MinIO. Policy-guarded archive/restore requests use a PostgreSQL-polling worker; Redis Pub/Sub and a leased outbox publisher now provide best-effort pickup hints without changing correctness or job retry budgets. Real-stack Phase 4 failure injection and pickup-latency evidence remain pending. Reconciliation and benchmarks remain planned. This is not a production-ready service.
 
 The broader scope and exit criteria are in [PLAN.md](PLAN.md). Commands, local verification evidence, and remaining limitations are recorded in [docs/milestone-1.md](docs/milestone-1.md).
 
@@ -135,15 +135,15 @@ Negative results and limitations belong in the report. Cost modeling is a deferr
 
 | Area | Implemented now | Core-release target |
 | --- | --- | --- |
-| API | Verified upload/download, cursor-paginated discovery, access and health endpoints | Lifecycle requests and operation status |
-| Persistence | Immutable content identity, metadata, desired/observed ingestion state, audit; two migrations | Durable operations, outbox, policy versions and findings |
-| Messaging | Celery with Redis; health task | Redis Pub/Sub wake-ups, independent PostgreSQL polling, idempotent execution, bounded database-scheduled retries |
-| Storage | Real MinIO staging/private active buckets, scoped API user, bounded presigned POST, destination verification | Archive/restore and safe staging maintenance |
-| Policies | Model foundation | One seeded, deterministic, versioned policy with acceptance/rejection reasons |
-| Recovery | No lifecycle recovery workflow yet | Bounded reconciliation and documented failure-injection results |
-| Evidence | Real PostgreSQL/MinIO ingestion, concurrency, corruption, interrupted-commit and restart checks | Lifecycle failure matrix and reproducible discovery benchmark |
+| API | Verified upload/download, lifecycle requests, operation status and health endpoints | Metrics and reconciliation APIs, if justified |
+| Persistence | Immutable content identity, lifecycle operations, audit, outbox, policy versions | Reconciliation findings and measured index tuning |
+| Messaging | Redis Pub/Sub hints, leased outbox relay, independent PostgreSQL polling | Real-stack failure-injection evidence and latency measurements |
+| Storage | Real MinIO staging/private active/archive buckets, scoped users, verified archive/restore | Production S3 validation and safe staging maintenance |
+| Policies | Seeded deterministic policy with acceptance/rejection reasons | Broader policy administration |
+| Recovery | Controlled lifecycle recovery and persisted attempt history | Bounded reconciliation and documented failure-injection results |
+| Evidence | Focused contract/unit checks and local PostgreSQL/MinIO lifecycle tests | Full Phase 4 failure matrix and reproducible discovery benchmark |
 
-The target retains Redis and adds MinIO. Redis Pub/Sub carries ephemeral operation-ID notifications, while PostgreSQL stores durable work, attempts, retry deadlines, and failures. A subscriber and an independent bounded database poller feed one execution worker. This is a planned execution adapter, not Celery's existing Redis queue transport; the current Celery bootstrap does not implement it.
+The system retains Redis and MinIO. Redis Pub/Sub carries ephemeral operation-ID notifications, while PostgreSQL stores durable work, attempts, retry deadlines, and failures. A subscriber and an independent bounded database poller feed one execution worker. This is separate from Celery's existing Redis queue transport; the Celery bootstrap does not implement lifecycle execution.
 
 ### Storage deployment roadmap
 
@@ -322,9 +322,9 @@ The lifecycle worker (`python -m app.tasks.lifecycle run`) polls due jobs and ex
 
 `python -m app.tasks.lifecycle run-once` executes one bounded batch. With the stack running, `uv run python scripts/verify_lifecycle.py --api http://localhost:8000` performs a synthetic rejection, archive and restore and prints IDs, decisions, durations and digest checks (no URLs or credentials).
 
-Redis Pub/Sub wake-ups, the outbox publisher, metrics and the Milestone 2 evidence report remain planned in [docs/milestone-2-phase-4-plan.md](docs/milestone-2-phase-4-plan.md) and [docs/milestone-2-phase-5-plan.md](docs/milestone-2-phase-5-plan.md). Limits: local MinIO only, one worker, advisory locks are not distributed fencing, and a download URL issued before archival stops working once the active copy is deleted.
+Redis Pub/Sub wake-ups and the outbox publisher are implemented; real-stack failure injection and pickup-latency evidence remain in [docs/milestone-2-phase-4-plan.md](docs/milestone-2-phase-4-plan.md) and [docs/milestone-2-phase-5-plan.md](docs/milestone-2-phase-5-plan.md). Metrics and reconciliation remain planned. Limits: local MinIO only, one worker, advisory locks are not distributed fencing, and a download URL issued before archival stops working once the active copy is deleted.
 
-Policy evaluation, outbox notification publication, reconciliation, and finding inspection will start as bounded CLI commands rather than a large admin API. The execution adapter will continuously subscribe and independently poll eligible database operations and due retries.
+Policy evaluation, outbox notification publication, reconciliation, and finding inspection start as bounded CLI commands rather than a large admin API. The execution adapter continuously subscribes and independently polls eligible database operations and due retries. Use `python -m app.tasks.lifecycle publish-once` for a bounded outbox dispatch pass.
 
 ## Delivery Milestones
 
@@ -333,7 +333,7 @@ Milestone 1 has local exit evidence; the remaining milestones are planned. No CI
 | Milestone | Required exit evidence | Status |
 | --- | --- | --- |
 | 1. Verified catalog round trip | PostgreSQL/MinIO upload, checksum verification, query, download, duplicates, and restart persistence | Locally verified; see evidence |
-| 2. One complete lifecycle | Explainable policy -> archive -> restore; Pub/Sub wake-ups with database polling, missed-notification recovery, safe duplicates, concurrency guards, persisted retry/failure evidence | In progress: phases 1-3 locally tested (admission, polling worker, verified transfers, controlled recovery); Pub/Sub hints and evidence report planned |
+| 2. One complete lifecycle | Explainable policy -> archive -> restore; Pub/Sub wake-ups with database polling, missed-notification recovery, safe duplicates, concurrency guards, persisted retry/failure evidence | Implementation through Phase 4; focused checks pass, real-stack failure matrix and evidence report pending |
 | 3. Recovery and demonstration | Bounded reconciliation, findings, minimal metrics, and documented outcomes for every failure-matrix case | Planned |
 | 4. Evaluation and public evidence | Clean-checkout demonstration, fair discovery benchmark, maintenance overhead, and reproducible results report | Planned |
 
