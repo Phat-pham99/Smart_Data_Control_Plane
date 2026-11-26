@@ -2,16 +2,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+import time
 import uuid
+from datetime import UTC, datetime
 
 import httpx
 import pytest
 from app.config import get_settings
+from app.db.session import SessionLocal
 from app.execution import execute_job
+from app.models import Job, OutboxEvent
+from app.notifications import publish_once, redis_client
 from app.storage import get_storage, get_worker_storage
 from app.tasks import lifecycle as worker_cli
 from app.tasks.lifecycle import run_once
 from botocore.exceptions import ClientError
+from sqlalchemy import select
 
 from tests.test_ingestion_integration import client, pytestmark  # noqa: F401
 from tests.test_lifecycle_integration import archive, eligible_object
@@ -90,6 +97,61 @@ def test_run_once_polls_due_jobs_without_redis_and_ignores_finished_work():
     outcomes = {row["job_id"]: row["outcome"] for row in run_once(worker, limit=500)}
     assert outcomes[job_id] == "SUCCEEDED"
     assert job_id not in {row["job_id"] for row in run_once(worker, limit=500)}
+
+
+def test_outbox_hint_executes_job_through_normal_claim_path():
+    storage = get_worker_storage()
+    _, _, _, object_id = eligible_object()
+    job_id = uuid.UUID(archive(object_id).json()["id"])
+    with SessionLocal() as db:
+        event = db.scalar(select(OutboxEvent).where(OutboxEvent.job_id == job_id))
+        assert event.publish_attempts == 1
+        assert event.published_at is not None
+        event.published_at = None
+        event.publish_attempts = 0
+        event.next_publish_at = datetime.now(UTC)
+        db.commit()
+
+    settings = get_settings()
+
+    class SignaledHintQueue(worker_cli.HintQueue):
+        def __init__(self):
+            super().__init__(settings.hint_queue_size)
+            self.received = threading.Event()
+
+        def put(self, hinted_job_id):
+            accepted = super().put(hinted_job_id)
+            if accepted:
+                self.received.set()
+            return accepted
+
+    hints = SignaledHintQueue()
+    stop = threading.Event()
+    listener = threading.Thread(
+        target=worker_cli.listen_for_hints, args=(stop, hints), daemon=True
+    )
+    redis = redis_client(settings.worker_redis_timeout_seconds)
+    listener.start()
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            subscribers = redis.pubsub_numsub(settings.notification_channel)
+            if subscribers and subscribers[0][1] > 0:
+                break
+            time.sleep(0.02)
+        assert subscribers and subscribers[0][1] > 0
+        with SessionLocal() as db:
+            assert publish_once(db, redis, now=datetime.now(UTC), limit=1, job_id=job_id) == 1
+        assert hints.received.wait(2)
+    finally:
+        stop.set()
+        listener.join(timeout=settings.worker_redis_timeout_seconds + 1)
+        redis.close()
+
+    outcomes = worker_cli.process_hints(storage, hints)
+    assert outcomes == [{"job_id": str(job_id), "outcome": "SUCCEEDED"}]
+    with SessionLocal() as db:
+        assert db.get(Job, job_id).status.value == "SUCCEEDED"
 
 
 def test_worker_and_api_storage_credentials_are_independently_scoped():
