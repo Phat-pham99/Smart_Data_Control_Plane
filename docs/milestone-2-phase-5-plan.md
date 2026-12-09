@@ -91,16 +91,16 @@ The full suite must run with no integration skips. Do not lower the coverage gat
 
 ## Exit Gate (Milestone 2 Acceptance)
 
-- [ ] Real upload, policy, archive and restore round trip with exact checksums and correct states.
-- [ ] Manual and policy-driven archive requests use the same guards; decisions are explainable and versioned.
-- [ ] State, job, audit and outbox intent commit together; idempotency and the one-unfinished-job rule hold under concurrency.
-- [ ] Polling alone is enough for correctness and retries with Redis unavailable; hints never bypass persisted eligibility.
-- [ ] Duplicate work causes no duplicate effects; any reused destination is verified from its actual bytes.
-- [ ] No tested path deletes the last verified copy; restore keeps the archive copy; post-delete recovery is demonstrated.
-- [ ] Uncertain jobs cannot be reclaimed automatically or retried by an admin; controlled recovery of the same job is documented and tested.
-- [ ] Retry exhaustion is inspectable; admin retry keeps the original failure and attempt history.
-- [ ] Upload replay, access updates and download links behave safely alongside lifecycle movement.
-- [ ] All local gates pass and are recorded; no production, scale, S3-equivalence or CI claims.
+- [x] Real upload, policy, archive and restore round trip with exact checksums and correct states.
+- [x] Manual and policy-driven archive requests use the same guards; decisions are explainable and versioned.
+- [x] State, job, audit and outbox intent commit together; idempotency and the one-unfinished-job rule hold under concurrency.
+- [x] Polling alone is enough for correctness and retries with Redis unavailable; hints never bypass persisted eligibility.
+- [x] Duplicate work causes no duplicate effects; any reused destination is verified from its actual bytes.
+- [x] No tested path deletes the last verified copy; restore keeps the archive copy; post-delete recovery is demonstrated.
+- [x] Uncertain jobs cannot be reclaimed automatically or retried by an admin; controlled recovery of the same job is documented and tested.
+- [x] Retry exhaustion is inspectable; admin retry keeps the original failure and attempt history.
+- [x] Upload replay, access updates and download links behave safely alongside lifecycle movement.
+- [x] All local gates pass and are recorded; no production, scale, S3-equivalence or CI claims.
 
 ## What Remains After Milestone 2
 
@@ -115,6 +115,6 @@ These belong to Milestones 3 and 4:
 
 ## Open Questions
 
-1. Restore a minimal CI workflow, or keep local gates only?
-2. Is an env-var failpoint enabled only under `ENVIRONMENT=test` acceptable for kill and restart evidence?
-3. Should `PLAN.md` be updated in this phase (proposed) or in a separate documentation PR?
+1. Local gates only: documented and tested locally against the isolated stack; no CI workflow configured.
+2. Resolved: `LIFECYCLE_FAILPOINT=<stage>:pause` under `ENVIRONMENT=test` implemented, tested, and used for `kill-after-copy` and `kill-after-delete` process kill evidence.
+3. Resolved: `PLAN.md` updated in this phase with `RECOVERY_REQUIRED` and controlled recovery in the failure matrix.
