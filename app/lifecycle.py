@@ -5,7 +5,7 @@ import json
 import logging
 import secrets
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, Security
@@ -18,6 +18,7 @@ from app.config import get_settings
 from app.db.session import get_db
 from app.enums import JobStatus, JobType, LifecycleState
 from app.models import AuditEvent, Job, JobAttempt, OutboxEvent, Policy, StorageObject
+from app.notifications import publish_after_admission
 from app.ownership import ObjectBusy, object_lock
 from app.policies import (
     ObjectFacts,
@@ -152,6 +153,8 @@ def _enqueue(
             schema_version=1,
             payload={"job_id": str(job.id)},
             publish_attempts=0,
+            # The admitting process publishes first; the relay waits out this grace lease.
+            next_publish_at=now + timedelta(seconds=get_settings().outbox_lease_seconds),
         )
     )
     db.commit()
@@ -249,6 +252,8 @@ def enqueue_candidates(db: Session, policy: PolicyRef, limit: int) -> list[dict]
         key = f"policy:{policy.name}:v{policy.version}:content-v{obj.content_version}"
         try:
             job, created = admit(db, obj.id, JobType.ARCHIVE, key, "POLICY", policy)
+            if created:
+                publish_after_admission(job.id)
             results.append({"object_id": str(obj.id), "job_id": str(job.id), "created": created})
         except AdmissionError as error:
             db.rollback()
@@ -272,10 +277,12 @@ def job_view(db: Session, job: Job) -> JobView:
 
 def _admission_response(db, response, object_id, job_type, key) -> JobView:
     try:
-        job, _ = admit(db, object_id, job_type, key, "API")
+        job, created = admit(db, object_id, job_type, key, "API")
     except AdmissionError as error:
         db.rollback()
         raise error.as_http() from None
+    if created:
+        publish_after_admission(job.id)
     response.headers["Location"] = f"/v1/jobs/{job.id}"
     return job_view(db, job)
 
@@ -336,15 +343,17 @@ def retry_job(
     idempotency_key: IdempotencyKey,
 ):
     try:
-        job = retry(db, job_id, idempotency_key, payload.reason)
+        job, created = retry(db, job_id, idempotency_key, payload.reason)
     except AdmissionError as error:
         db.rollback()
         raise error.as_http() from None
+    if created:
+        publish_after_admission(job.id)
     response.headers["Location"] = f"/v1/jobs/{job.id}"
     return job_view(db, job)
 
 
-def retry(db: Session, job_id: uuid.UUID, key: str, reason: str) -> Job:
+def retry(db: Session, job_id: uuid.UUID, key: str, reason: str) -> tuple[Job, bool]:
     """Create a linked replacement for a settled failed job; never takes over uncertain work."""
 
     if not key.strip():
@@ -358,7 +367,7 @@ def retry(db: Session, job_id: uuid.UUID, key: str, reason: str) -> Job:
         replacement = db.scalar(select(Job).where(Job.retry_of_job_id == original.id))
         if replacement is not None:
             if replacement.idempotency_key == key:
-                return replacement
+                return replacement, False
             raise AdmissionError(409, "Job already has a replacement")
         if _replay(db, original.object_id, key, request_fingerprint) is not None:
             raise AdmissionError(409, "Idempotency-Key was used with a different request")
@@ -398,7 +407,7 @@ def retry(db: Session, job_id: uuid.UUID, key: str, reason: str) -> Job:
             for name in ("source_bucket", "source_key", "destination_bucket", "destination_key")
         }
         try:
-            return _enqueue(
+            job = _enqueue(
                 db,
                 obj,
                 original.job_type,
@@ -411,6 +420,7 @@ def retry(db: Session, job_id: uuid.UUID, key: str, reason: str) -> Job:
                 retry_of=original.id,
                 reason=reason,
             )
+            return job, True
         except DatabaseConflict as error:
             db.rollback()
             if getattr(error.orig, "sqlstate", None) != "23505":

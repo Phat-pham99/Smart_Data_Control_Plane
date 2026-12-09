@@ -135,7 +135,8 @@ def test_archive_admission_is_atomic_idempotent_and_explained():
         assert stored.destination_key == f"objects/{object_id}/v1"
         event = db.scalar(select(OutboxEvent).where(OutboxEvent.job_id == stored.id))
         assert event.payload == {"job_id": job["id"]}
-        assert event.published_at is None
+        # The admission made one best-effort attempt; the replay did not publish again.
+        assert event.publish_attempts == 1
         audit = db.scalar(select(AuditEvent).where(AuditEvent.job_id == stored.id))
         assert audit.event_type == "ARCHIVE_REQUESTED"
         assert audit.details["decision"]["inputs"]["workflow_state"] == "COMPLETE"

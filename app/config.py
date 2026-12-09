@@ -52,6 +52,16 @@ class Settings(BaseSettings):
     retry_cap_seconds: float = Field(default=60, ge=1, le=3600)
     retry_jitter_ratio: float = Field(default=0.25, ge=0, le=1)
 
+    notification_channel: str = Field(
+        default="lifecycle:jobs:v1", min_length=1, max_length=128, pattern=r"^[A-Za-z0-9:._-]+$"
+    )
+    api_publish_timeout_ms: int = Field(default=200, ge=10, le=5000)
+    worker_redis_timeout_seconds: float = Field(default=2, ge=0.1, le=30)
+    outbox_max_attempts: int = Field(default=20, ge=1, le=100)
+    outbox_lease_seconds: float = Field(default=30, ge=1, le=600)
+    outbox_batch_size: int = Field(default=50, ge=1, le=500)
+    hint_queue_size: int = Field(default=100, ge=1, le=10000)
+
     @property
     def broker_url(self) -> str:
         return self.celery_broker_url or self.redis_url

@@ -112,7 +112,7 @@ A production-inspired reference project for application-aware object lifecycle g
 
 **Storage direction:** The MVP is designed to use MinIO for local development, integration tests, and demonstrations. A future production-ready version should use **Amazon S3 for globally accessed, terabyte-scale object data**.
 
-**Current status: verified catalog ingestion, locally tested.** Upload initiation/completion, streamed SHA-256 verification, metadata discovery, download, access recording, and restart persistence work against PostgreSQL and MinIO. Milestone 2 is in progress: policy-guarded archive/restore requests are executed by a PostgreSQL-polling worker that verifies bytes before any delete; Redis Pub/Sub hints and the Milestone 2 evidence report are still planned. Reconciliation and benchmarks remain planned. This is not a production-ready service.
+**Current status: verified catalog ingestion, locally tested.** Upload initiation/completion, streamed SHA-256 verification, metadata discovery, download, access recording, and restart persistence work against PostgreSQL and MinIO. Milestone 2 is in progress: policy-guarded archive/restore requests are executed by a PostgreSQL-polling worker that verifies bytes before any delete, and best-effort Redis Pub/Sub hints shorten pickup without affecting correctness; the Milestone 2 evidence report is still planned. Reconciliation and benchmarks remain planned. This is not a production-ready service.
 
 The broader scope and exit criteria are in [PLAN.md](PLAN.md). Commands, local verification evidence, and remaining limitations are recorded in [docs/milestone-1.md](docs/milestone-1.md).
 
@@ -137,13 +137,13 @@ Negative results and limitations belong in the report. Cost modeling is a deferr
 | --- | --- | --- |
 | API | Verified upload/download, cursor-paginated discovery, access and health endpoints | Lifecycle requests and operation status |
 | Persistence | Immutable content identity, metadata, desired/observed ingestion state, audit; two migrations | Durable operations, outbox, policy versions and findings |
-| Messaging | Celery with Redis; health task | Redis Pub/Sub wake-ups, independent PostgreSQL polling, idempotent execution, bounded database-scheduled retries |
+| Messaging | Transactional outbox, best-effort Redis Pub/Sub `job_ready` hints, authoritative PostgreSQL polling and database-scheduled retries; legacy Celery health task is opt-in | Redis Pub/Sub wake-ups, independent PostgreSQL polling, idempotent execution, bounded database-scheduled retries |
 | Storage | Real MinIO staging/private active buckets, scoped API user, bounded presigned POST, destination verification | Archive/restore and safe staging maintenance |
 | Policies | Model foundation | One seeded, deterministic, versioned policy with acceptance/rejection reasons |
 | Recovery | No lifecycle recovery workflow yet | Bounded reconciliation and documented failure-injection results |
 | Evidence | Real PostgreSQL/MinIO ingestion, concurrency, corruption, interrupted-commit and restart checks | Lifecycle failure matrix and reproducible discovery benchmark |
 
-The target retains Redis and adds MinIO. Redis Pub/Sub carries ephemeral operation-ID notifications, while PostgreSQL stores durable work, attempts, retry deadlines, and failures. A subscriber and an independent bounded database poller feed one execution worker. This is a planned execution adapter, not Celery's existing Redis queue transport; the current Celery bootstrap does not implement it.
+The target retains Redis and adds MinIO. Redis Pub/Sub carries ephemeral operation-ID notifications, while PostgreSQL stores durable work, attempts, retry deadlines, and failures. A subscriber and an independent bounded database poller feed one execution worker. This adapter is separate from the legacy Celery bootstrap's Redis queue transport, which it does not use.
 
 ### Storage deployment roadmap
 
@@ -251,7 +251,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-Compose starts PostgreSQL 16, Redis 7, MinIO, bucket/user initialization, the non-root FastAPI image, and the `lifecycle-worker` (PostgreSQL polling, separate scoped MinIO user, no Redis dependency). The API waits for PostgreSQL before applying migrations; the worker starts after the API is healthy. The obsolete Celery health worker is opt-in through the `legacy-worker` profile.
+Compose starts PostgreSQL 16, Redis 7, MinIO, bucket/user initialization, the non-root FastAPI image, and the `lifecycle-worker` (PostgreSQL polling plus optional Redis hints, separate scoped MinIO user; it starts and stays correct without Redis). The API waits for PostgreSQL before applying migrations; the worker starts after the API is healthy. The obsolete Celery health worker is opt-in through the `legacy-worker` profile.
 
 ```bash
 curl http://localhost:8000/
@@ -274,13 +274,14 @@ See [.env.example](.env.example) and [app/config.py](app/config.py). Keep real s
 | Variable | Current purpose |
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL connection URL |
-| `REDIS_URL` | Diagnostic readiness check and legacy Celery defaults |
+| `REDIS_URL` | Best-effort job hints, diagnostic readiness check, and legacy Celery defaults |
 | `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND` | Optional legacy Celery overrides |
 | `S3_REGION`, `S3_BUCKET`, `S3_STAGING_BUCKET`, `S3_ENDPOINT_URL` | Internal verified-ingestion storage settings |
 | `S3_PUBLIC_ENDPOINT_URL` | Endpoint clients can reach for signed transfers |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Scoped storage credentials; synthetic local resources only |
 | `WORKER_AWS_ACCESS_KEY_ID`, `WORKER_AWS_SECRET_ACCESS_KEY` | Separate lifecycle-worker MinIO identity (active/archive copy, active-only delete); the worker refuses to start without it or with the API credentials |
 | `POLL_BATCH_SIZE`, `POLL_INTERVAL_SECONDS`, `RETRY_BASE_SECONDS`, `RETRY_CAP_SECONDS`, `RETRY_JITTER_RATIO`, `JOB_MAX_ATTEMPTS` | Worker polling and bounded retry tuning |
+| `NOTIFICATION_CHANNEL`, `API_PUBLISH_TIMEOUT_MS`, `WORKER_REDIS_TIMEOUT_SECONDS`, `OUTBOX_MAX_ATTEMPTS`, `OUTBOX_LEASE_SECONDS`, `OUTBOX_BATCH_SIZE`, `HINT_QUEUE_SIZE` | Pub/Sub hint channel, Redis timeouts (200 ms API, 2 s worker), outbox publication budget/lease, and the bounded hint queue |
 | `MAX_UPLOAD_BYTES`, `SIGNED_URL_SECONDS` | Host application defaults: 10 MiB uploads and 300-second signed transfers |
 | `ADMIN_API_KEY` | Enables the admin retry endpoint (`X-Admin-API-Key`); unset returns 503 |
 
@@ -313,18 +314,20 @@ Discovery supports owner/dataset/workflow/lifecycle, desired/observed class, `cr
 
 Archive and restore requests record durable intent first: object state, job, audit decision and outbox event commit in one PostgreSQL transaction under the per-object advisory lock. Manual requests and `python -m app.policies enqueue` use the same seeded `archive-completed-cold-datasets` v1 policy and safety guards; `python -m app.policies evaluate [--at ISO] [--object-id ID]` is a dry run that returns reason codes. Activated policy versions are immutable. Admin retry is disabled (503) unless `ADMIN_API_KEY` is set and is not an authorization model for other routes.
 
-The lifecycle worker (`python -m app.tasks.lifecycle run`) polls due jobs and executes one at a time under the object lock:
+The lifecycle worker (`python -m app.tasks.lifecycle run`) polls due jobs at startup and every `POLL_INTERVAL_SECONDS`, handles Redis hints between polls, and executes one job at a time under the object lock:
 
 - **Archive:** revalidate the job's policy version, verify the source, copy with an ETag precondition (or reuse an archive copy only after verifying its bytes), verify the destination, revalidate again, record delete intent, delete the active copy, then commit `ARCHIVED`.
 - **Restore:** verify the archive copy, copy or verify the active destination, commit `ACTIVE` with `archive_copy_retained=true`. The archive copy is never deleted.
 - **Failures:** settled read failures retry with capped exponential backoff and jitter until `max_attempts`; permanent failures (checksum mismatch, conflicting destination, denied storage, policy change) become `FAILED` and return the object to its last verified placement; uncertain outcomes (timeout around copy/delete, lost lock, commit failure after delete) become `RECOVERY_REQUIRED` and are never retried automatically. At startup, `RUNNING` jobs whose object lock is free are quarantined to `RECOVERY_REQUIRED`.
 - **Controlled recovery:** after confirming the old worker has stopped and storage requests have settled, run `python -m app.tasks.lifecycle recover --job-id ID --operator NAME --attest-worker-stopped --attest-requests-settled`. It inspects real bytes and resumes the same job; a missing source is accepted only when this job recorded delete intent.
 
-`python -m app.tasks.lifecycle run-once` executes one bounded batch. With the stack running, `uv run python scripts/verify_lifecycle.py --api http://localhost:8000` performs a synthetic rejection, archive and restore and prints IDs, decisions, durations and digest checks (no URLs or credentials).
+`python -m app.tasks.lifecycle run-once` executes one bounded batch; `publish-once` relays one bounded outbox batch; `hint --job-id ID` (test only) feeds one local hint through the normal claim. With the stack running, `uv run python scripts/verify_lifecycle.py --api http://localhost:8000` performs a synthetic rejection, archive and restore and prints IDs, decisions, durations and digest checks (no URLs or credentials).
 
-Redis Pub/Sub wake-ups, the outbox publisher, metrics and the Milestone 2 evidence report remain planned in [docs/milestone-2-phase-4-plan.md](docs/milestone-2-phase-4-plan.md) and [docs/milestone-2-phase-5-plan.md](docs/milestone-2-phase-5-plan.md). Limits: local MinIO only, one worker, advisory locks are not distributed fencing, and a download URL issued before archival stops working once the active copy is deleted.
+**Notifications change latency only, not correctness, retry budgets or ordering.** After the admission commit, outside the object lock, the API makes one `PUBLISH` attempt of `{"schema_version":1,"event_type":"job_ready","job_id":...}` on `lifecycle:jobs:v1` with a 200 ms timeout; failure never changes the `202`, and idempotent replays do not publish again. The worker relays unpublished outbox rows (lease, capped backoff, 20 attempts, sanitized `last_error`). Its subscriber validates each message (at most 256 bytes, exact schema), counts and drops invalid ones without database access, and feeds a bounded, de-duplicating hint queue. A hint only nominates a job for the same conditional claim as polling, so it cannot run a job early, twice, or while it awaits recovery. Lost, duplicated, dropped or malformed hints are covered by polling, which continues during Redis outages.
 
-Policy evaluation, outbox notification publication, reconciliation, and finding inspection will start as bounded CLI commands rather than a large admin API. The execution adapter will continuously subscribe and independently poll eligible database operations and due retries.
+Metrics and the Milestone 2 evidence report remain planned in [docs/milestone-2-phase-5-plan.md](docs/milestone-2-phase-5-plan.md). Limits: local MinIO only, one worker, advisory locks are not distributed fencing, and a download URL issued before archival stops working once the active copy is deleted.
+
+Reconciliation and finding inspection will start as bounded CLI commands, like policy evaluation and outbox publication, rather than a large admin API.
 
 ## Delivery Milestones
 
@@ -333,7 +336,7 @@ Milestone 1 has local exit evidence; the remaining milestones are planned. No CI
 | Milestone | Required exit evidence | Status |
 | --- | --- | --- |
 | 1. Verified catalog round trip | PostgreSQL/MinIO upload, checksum verification, query, download, duplicates, and restart persistence | Locally verified; see evidence |
-| 2. One complete lifecycle | Explainable policy -> archive -> restore; Pub/Sub wake-ups with database polling, missed-notification recovery, safe duplicates, concurrency guards, persisted retry/failure evidence | In progress: phases 1-3 locally tested (admission, polling worker, verified transfers, controlled recovery); Pub/Sub hints and evidence report planned |
+| 2. One complete lifecycle | Explainable policy -> archive -> restore; Pub/Sub wake-ups with database polling, missed-notification recovery, safe duplicates, concurrency guards, persisted retry/failure evidence | In progress: phases 1-4 locally tested (admission, polling worker, verified transfers, controlled recovery, Pub/Sub hints); evidence report planned |
 | 3. Recovery and demonstration | Bounded reconciliation, findings, minimal metrics, and documented outcomes for every failure-matrix case | Planned |
 | 4. Evaluation and public evidence | Clean-checkout demonstration, fair discovery benchmark, maintenance overhead, and reproducible results report | Planned |
 
