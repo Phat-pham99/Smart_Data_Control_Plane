@@ -20,7 +20,7 @@ Out of scope: metrics and dashboards, multiple workers, broker dead-letter queue
 
 ## Decisions
 
-These choices are proposed. Confirm or change them before implementation.
+Implemented with these choices; `outbox_batch_size` (50) was added for the relay.
 
 | Topic | Proposal |
 |---|---|
@@ -102,8 +102,23 @@ Measurement, not a benchmark: pickup latency (admission commit to claim) at p50 
 - Latency and polling-load measurements are recorded with their limits: local only, one worker, small sample.
 - Documentation states that notifications change latency only, not correctness, retry budgets or ordering.
 
+## Local Results (2026-11-30)
+
+Isolated Compose stack (`lifecycle-phase4-ci`), one worker, local MinIO, 20 sequential 1 MiB archive jobs per setting via `scripts/measure_pickup.py`. Pickup is `started_at - created_at`; `created_at` is the admission transaction start, a few milliseconds before commit. "Polling only" means Redis was stopped.
+
+| Setting | Pickup p50 | Pickup p95 | Idle DB transactions/min |
+|---|---|---|---|
+| Hints + polling, 2 s | 0.032 s | 0.057 s | 228 |
+| Polling only, 2 s | 1.456 s | 1.741 s | 229 |
+| Hints + polling, 15 s | 0.028 s | 0.047 s | 171 |
+| Polling only, 15 s | 14.444 s | 14.516 s | 77 |
+
+Limits: small sequential sample on one laptop, so polling-only pickup reflects how the client's pacing aligns with the poll phase, not a uniform arrival distribution. Transaction counts are whole-database `pg_stat_database` deltas over 60 s after each run; they include API health checks and autovacuum. The 2 s pair is equal; the 94/min gap in the 15 s pair is unexplained by this run (the subscriber issues no database queries), so Phase 5 should repeat it with per-application counts. The worker itself issues about two transactions per poll (due-job query and relay claim) plus pool pings.
+
+Gates: 144 tests pass with `RUN_INTEGRATION=1` (91.7% coverage); the Phase 3 and admission suites (45 tests) pass with Redis stopped; `alembic check` reports no drift; `scripts/verify_lifecycle.py` completes archive and restore through the containerized worker, both started by hints.
+
 ## Open Questions
 
-1. Should the API publish right after commit (proposed), or should only the worker relay publish, accepting less benefit?
-2. Should the poll interval stay at 2 s after Phase 4, or be raised based on the measurement?
-3. Is a 200 ms Redis timeout acceptable latency for an admission request during a Redis outage?
+1. Resolved: the API publishes right after commit; the relay covers failures and crashes.
+2. Kept at 2 s. Hints make pickup independent of the interval while Redis is up; a longer interval lowers poll load but raises worst-case pickup during a Redis outage to the interval. Revisit with Phase 5 evidence.
+3. Resolved: 200 ms. A silent Redis that accepts connections but never answers still returns `202` within the budget (tested).

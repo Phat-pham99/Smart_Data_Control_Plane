@@ -159,6 +159,18 @@ def due_job_ids(db: Session, now: datetime, limit: int) -> list[uuid.UUID]:
     return ids
 
 
+def is_due(db: Session, job_id: uuid.UUID, now: datetime) -> bool:
+    """Pre-check for hints; the conditional claim still decides."""
+
+    due = db.scalar(
+        select(Job.id).where(
+            Job.id == job_id, Job.status.in_(CLAIMABLE), Job.next_attempt_at <= now
+        )
+    )
+    db.commit()
+    return due is not None
+
+
 @dataclass
 class Run:
     db: Session
