@@ -240,14 +240,14 @@ Reconcile catalog rows and storage listings in separate bounded, resumable passe
 | Commit succeeds; publication is interrupted | Independent database polling picks up the original operation; pending outbox publication may reduce latency. |
 | Publication succeeds; attempt is not committed | Duplicate publication has no additional logical effect. |
 | Notification is lost or Redis/subscriber restarts | Startup and periodic database polling recover eligible work without notification replay. |
-| Worker stops after claim, copy, verification, or source deletion | After exclusive ownership is re-established, inspect real bytes and resume the same operation without deleting the last verified copy. |
+| Worker stops after claim, copy, verification, or source deletion | Startup quarantines the operation to `RECOVERY_REQUIRED`. After exclusive ownership is re-established (worker stopped, requests settled), controlled recovery inspects real bytes and resumes the same operation without deleting the last verified copy. |
 | Duplicate command, notification or poll result | At most one active executor per object; completed work is skipped without new mutations. |
 | Transient MinIO, PostgreSQL, or Redis failure | Bounded database-scheduled retries and visible attempt history; Redis outages cannot block database pickup. |
-| Checksum mismatch or conflicting destination | No source deletion or success state; record finding and require review of ambiguous bytes. |
-| Expected active/archive copy is missing | Mark missing or drifted; copy from a verified alternative only when catalog intent authorizes it. Otherwise require manual recovery. |
+| Checksum mismatch or conflicting destination | No source deletion or success state; operation settles as `FAILED` (`DESTINATION_CONFLICT`), object returns to last verified serving state, and ambiguous bytes require review. |
+| Expected active/archive copy is missing | Mark missing or drifted; copy from a verified alternative only when catalog intent authorizes it. Otherwise quarantine to `RECOVERY_REQUIRED` and require manual recovery. |
 | Both copies exist | Accept explicitly retained restore copies; otherwise classify using operation stage and intent before any repair. |
 | Unregistered storage object | Record orphan after upload grace period; no automatic adoption or deletion. |
-| Operation is stuck | Record finding, distinguish pending delivery from uncertain ownership, and recover only after the ownership rule is satisfied. |
+| Operation is stuck or ownership uncertain | Transition to `RECOVERY_REQUIRED`, distinguish pending delivery from uncertain ownership, and execute controlled recovery only after operator attestation of worker shutdown and settled requests. |
 | Malformed notification or exhausted retry budget | No unsafe mutation; logged notification diagnostics and queryable database failure evidence. |
 
 Safe automatic repairs are limited to republishing durable intent, resuming exclusively owned operations, verified authorized copies, and evidence-backed metadata completion. Destructive ambiguity requires manual review. Findings must remain visible even when repaired.

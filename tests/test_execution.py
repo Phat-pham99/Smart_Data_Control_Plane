@@ -489,3 +489,23 @@ def test_recovery_refuses_jobs_that_are_not_blocked():
         execute_job(uuid.uuid4(), storage, attestation=OPERATOR)
     assert state(job_id)[0].status == JobStatus.PENDING
     assert storage.calls == []
+
+
+def test_failpoint_pauses_at_configured_stage_and_bypasses_during_recovery(monkeypatch):
+    storage = FakeStorage()
+    job_id = request(seed(storage))
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    monkeypatch.setenv("LIFECYCLE_FAILPOINT", "COPIED:pause")
+
+    class FailpointReached(BaseException):
+        pass
+
+    monkeypatch.setattr(
+        "app.execution.time.sleep", lambda _: (_ for _ in ()).throw(FailpointReached)
+    )
+    with pytest.raises(FailpointReached):
+        execute_job(job_id, storage)
+    assert state(job_id)[2][0].stage == "COPIED"
+
+    # Recovery must ignore the failpoint and complete
+    assert execute_job(job_id, storage, attestation=OPERATOR) == "SUCCEEDED"

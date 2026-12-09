@@ -112,9 +112,9 @@ A production-inspired reference project for application-aware object lifecycle g
 
 **Storage direction:** The MVP is designed to use MinIO for local development, integration tests, and demonstrations. A future production-ready version should use **Amazon S3 for globally accessed, terabyte-scale object data**.
 
-**Current status: verified catalog ingestion, locally tested.** Upload initiation/completion, streamed SHA-256 verification, metadata discovery, download, access recording, and restart persistence work against PostgreSQL and MinIO. Milestone 2 is in progress: policy-guarded archive/restore requests are executed by a PostgreSQL-polling worker that verifies bytes before any delete, and best-effort Redis Pub/Sub hints shorten pickup without affecting correctness; the Milestone 2 evidence report is still planned. Reconciliation and benchmarks remain planned. This is not a production-ready service.
+**Current status: verified catalog ingestion, policy evaluation, archive, restore, and controlled recovery, locally verified.** Upload initiation/completion, streamed SHA-256 verification, metadata discovery, download, access recording, and restart persistence work against PostgreSQL and MinIO. Milestone 2 is complete and locally verified: policy-guarded archive/restore requests are executed by a PostgreSQL-polling worker that verifies bytes before any delete; best-effort Redis Pub/Sub hints shorten pickup without affecting correctness; and controlled recovery safely resumes interrupted operations without deleting the last verified copy. Milestone 3 (reconciliation and findings) and Milestone 4 (benchmarks) remain planned. This is not a production-ready service.
 
-The broader scope and exit criteria are in [PLAN.md](PLAN.md). Commands, local verification evidence, and remaining limitations are recorded in [docs/milestone-1.md](docs/milestone-1.md).
+The broader scope and exit criteria are in [PLAN.md](PLAN.md). Commands, local verification evidence, and remaining limitations are recorded in [docs/milestone-1.md](docs/milestone-1.md) and [docs/milestone-2.md](docs/milestone-2.md).
 
 [Setup](#run-the-ingestion-mvp) | [API status](#api-status) | [Checks](#development-and-checks) | [Evidence and limitations](#evidence-and-limitations)
 
@@ -135,13 +135,13 @@ Negative results and limitations belong in the report. Cost modeling is a deferr
 
 | Area | Implemented now | Core-release target |
 | --- | --- | --- |
-| API | Verified upload/download, cursor-paginated discovery, access and health endpoints | Lifecycle requests and operation status |
-| Persistence | Immutable content identity, metadata, desired/observed ingestion state, audit; two migrations | Durable operations, outbox, policy versions and findings |
+| API | Verified upload/download, cursor-paginated discovery, access and health endpoints, lifecycle requests, job attempts and admin retry | Complete lifecycle API, findings inspection |
+| Persistence | Immutable content identity, metadata, desired/observed state, audit, durable jobs, attempts, outbox, and policy versions; three migrations | Durable operations, outbox, policy versions and findings |
 | Messaging | Transactional outbox, best-effort Redis Pub/Sub `job_ready` hints, authoritative PostgreSQL polling and database-scheduled retries; legacy Celery health task is opt-in | Redis Pub/Sub wake-ups, independent PostgreSQL polling, idempotent execution, bounded database-scheduled retries |
-| Storage | Real MinIO staging/private active buckets, scoped API user, bounded presigned POST, destination verification | Archive/restore and safe staging maintenance |
-| Policies | Model foundation | One seeded, deterministic, versioned policy with acceptance/rejection reasons |
-| Recovery | No lifecycle recovery workflow yet | Bounded reconciliation and documented failure-injection results |
-| Evidence | Real PostgreSQL/MinIO ingestion, concurrency, corruption, interrupted-commit and restart checks | Lifecycle failure matrix and reproducible discovery benchmark |
+| Storage | Real MinIO staging/private active/archive buckets, scoped API and worker users, verified archive/restore movement, retained archive copy | Archive/restore and safe staging maintenance |
+| Policies | One seeded, deterministic, versioned policy (`archive-completed-cold-datasets` v1) with acceptance/rejection reasons | Rich policy rules and scheduled bulk enforcement |
+| Recovery | Interrupted worker quarantine (`RECOVERY_REQUIRED`), controlled recovery requiring worker-stopped and settled-requests attestations | Bounded reconciliation and documented failure-injection results |
+| Evidence | Milestone 1 ingestion evidence and Milestone 2 failure-matrix evidence (7 scenarios) recorded | Complete failure matrix and reproducible discovery benchmark |
 
 The target retains Redis and adds MinIO. Redis Pub/Sub carries ephemeral operation-ID notifications, while PostgreSQL stores durable work, attempts, retry deadlines, and failures. A subscriber and an independent bounded database poller feed one execution worker. This adapter is separate from the legacy Celery bootstrap's Redis queue transport, which it does not use.
 
@@ -321,22 +321,22 @@ The lifecycle worker (`python -m app.tasks.lifecycle run`) polls due jobs at sta
 - **Failures:** settled read failures retry with capped exponential backoff and jitter until `max_attempts`; permanent failures (checksum mismatch, conflicting destination, denied storage, policy change) become `FAILED` and return the object to its last verified placement; uncertain outcomes (timeout around copy/delete, lost lock, commit failure after delete) become `RECOVERY_REQUIRED` and are never retried automatically. At startup, `RUNNING` jobs whose object lock is free are quarantined to `RECOVERY_REQUIRED`.
 - **Controlled recovery:** after confirming the old worker has stopped and storage requests have settled, run `python -m app.tasks.lifecycle recover --job-id ID --operator NAME --attest-worker-stopped --attest-requests-settled`. It inspects real bytes and resumes the same job; a missing source is accepted only when this job recorded delete intent.
 
-`python -m app.tasks.lifecycle run-once` executes one bounded batch; `publish-once` relays one bounded outbox batch; `hint --job-id ID` (test only) feeds one local hint through the normal claim. With the stack running, `uv run python scripts/verify_lifecycle.py --api http://localhost:8000` performs a synthetic rejection, archive and restore and prints IDs, decisions, durations and digest checks (no URLs or credentials).
+`python -m app.tasks.lifecycle run-once` executes one bounded batch; `publish-once` relays one bounded outbox batch; `hint --job-id ID` (test only) feeds one local hint through the normal claim. With the stack running, `uv run python scripts/verify_lifecycle.py --scenario all --api http://localhost:8000` performs the full suite of 7 synthetic lifecycle and failure scenarios, printing IDs, decisions, durations and digest checks (no URLs or credentials).
 
 **Notifications change latency only, not correctness, retry budgets or ordering.** After the admission commit, outside the object lock, the API makes one `PUBLISH` attempt of `{"schema_version":1,"event_type":"job_ready","job_id":...}` on `lifecycle:jobs:v1` with a 200 ms timeout; failure never changes the `202`, and idempotent replays do not publish again. The worker relays unpublished outbox rows (lease, capped backoff, 20 attempts, sanitized `last_error`). Its subscriber validates each message (at most 256 bytes, exact schema), counts and drops invalid ones without database access, and feeds a bounded, de-duplicating hint queue. A hint only nominates a job for the same conditional claim as polling, so it cannot run a job early, twice, or while it awaits recovery. Lost, duplicated, dropped or malformed hints are covered by polling, which continues during Redis outages.
 
-Metrics and the Milestone 2 evidence report remain planned in [docs/milestone-2-phase-5-plan.md](docs/milestone-2-phase-5-plan.md). Limits: local MinIO only, one worker, advisory locks are not distributed fencing, and a download URL issued before archival stops working once the active copy is deleted.
+Milestone 2 evidence and failure-injection results are recorded in [docs/milestone-2.md](docs/milestone-2.md). Limits: local MinIO only, one worker, advisory locks are not distributed fencing, and a download URL issued before archival stops working once the active copy is deleted.
 
 Reconciliation and finding inspection will start as bounded CLI commands, like policy evaluation and outbox publication, rather than a large admin API.
 
 ## Delivery Milestones
 
-Milestone 1 has local exit evidence; the remaining milestones are planned. No CI workflow is configured, so all evidence comes from local runs.
+Milestones 1 and 2 have local exit evidence; the remaining milestones are planned. No CI workflow is configured, so all evidence comes from local runs.
 
 | Milestone | Required exit evidence | Status |
 | --- | --- | --- |
-| 1. Verified catalog round trip | PostgreSQL/MinIO upload, checksum verification, query, download, duplicates, and restart persistence | Locally verified; see evidence |
-| 2. One complete lifecycle | Explainable policy -> archive -> restore; Pub/Sub wake-ups with database polling, missed-notification recovery, safe duplicates, concurrency guards, persisted retry/failure evidence | In progress: phases 1-4 locally tested (admission, polling worker, verified transfers, controlled recovery, Pub/Sub hints); evidence report planned |
+| 1. Verified catalog round trip | PostgreSQL/MinIO upload, checksum verification, query, download, duplicates, and restart persistence | Locally verified; see [evidence](docs/milestone-1.md) |
+| 2. One complete lifecycle | Explainable policy -> archive -> restore; Pub/Sub wake-ups with database polling, missed-notification recovery, safe duplicates, concurrency guards, persisted retry/failure evidence | Locally verified; see [evidence](docs/milestone-2.md) |
 | 3. Recovery and demonstration | Bounded reconciliation, findings, minimal metrics, and documented outcomes for every failure-matrix case | Planned |
 | 4. Evaluation and public evidence | Clean-checkout demonstration, fair discovery benchmark, maintenance overhead, and reproducible results report | Planned |
 

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -194,6 +196,15 @@ class Run:
         self.attempt.stage = stage
         self.db.commit()
         log(self.job, "stage", attempt=self.attempt.attempt_number, stage=stage)
+        failpoint = os.getenv("LIFECYCLE_FAILPOINT")
+        if (
+            not self.recovery
+            and (os.getenv("ENVIRONMENT") == "test" or get_settings().environment == "test")
+            and failpoint == f"{stage}:pause"
+        ):
+            log(self.job, "failpoint_paused", stage=stage)
+            while True:
+                time.sleep(0.5)
 
     def verify(self, location: tuple[str, str], conflict: str, invalidates=False) -> str:
         try:
