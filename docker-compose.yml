@@ -114,6 +114,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-2}
       ENVIRONMENT: ${ENVIRONMENT:-development}
+      LIFECYCLE_FAILPOINT: ${LIFECYCLE_FAILPOINT:-}
       WAIT_FOR_DEPS: "true"
       S3_ENDPOINT_URL: http://minio:9000
       S3_BUCKET: lifecycle-dev

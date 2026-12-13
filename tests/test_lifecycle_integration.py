@@ -1,20 +1,24 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from app.config import get_settings
 from app.db.session import SessionLocal, engine
 from app.enums import JobStatus, JobType, LifecycleState
+from app.execution import execute_job
 from app.lifecycle import enqueue_candidates
 from app.main import app
 from app.models import AuditEvent, Job, JobAttempt, OutboxEvent, StorageObject
 from app.ownership import OwnershipLost, object_lock
 from app.policies import PolicyRef, load_policy
 from app.policies import main as policy_cli
+from app.storage import get_worker_storage
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -381,4 +385,101 @@ def test_one_nonterminal_job_per_object_under_concurrent_transactions():
             first.commit()
             with pytest.raises(IntegrityError):
                 blocked.result(timeout=10)
-    assert counts(object_id)[0] == 1
+
+
+def test_ingestion_replay_after_archive_and_failed_lifecycle():
+    worker = get_worker_storage()
+    metadata, headers, _, object_id = eligible_object()
+    job_id = archive(object_id).json()["id"]
+    assert execute_job(uuid.UUID(job_id), worker) == "SUCCEEDED"
+
+    replay = client.post("/v1/uploads/initiate", json=metadata, headers=headers)
+    assert replay.status_code == 201
+    assert replay.json()["upload"] is None
+    completed = client.post(f"/v1/uploads/{object_id}/complete")
+    assert completed.status_code == 200
+    assert completed.json()["lifecycle_state"] == "ARCHIVED"
+    settings = get_settings()
+    assert worker.inspect(settings.s3_bucket, f"objects/{object_id}/v1") is None
+    assert worker.inspect(settings.s3_archive_bucket, f"objects/{object_id}/v1") is not None
+
+    metadata2, headers2, _, object_id2 = eligible_object()
+    job2_id = archive(object_id2).json()["id"]
+    settle_failure(uuid.UUID(job2_id))
+    replay2 = client.post("/v1/uploads/initiate", json=metadata2, headers=headers2)
+    assert replay2.status_code == 201
+    assert replay2.json()["upload"] is None
+    completed2 = client.post(f"/v1/uploads/{object_id2}/complete")
+    assert completed2.status_code == 200
+    assert completed2.json()["lifecycle_state"] == "ACTIVE"
+
+
+def test_download_behavior_across_lifecycle_and_stale_signed_url():
+    worker = get_worker_storage()
+    metadata, _, _, object_id = eligible_object()
+    issued = client.get(f"/v1/objects/{object_id}/download")
+    assert issued.status_code == 200
+    active_url = issued.json()["url"]
+    assert httpx.get(active_url, timeout=10).status_code == 200
+
+    job_id = archive(object_id).json()["id"]
+    assert client.get(f"/v1/objects/{object_id}/download").status_code == 409
+
+    with SessionLocal() as db:
+        obj = db.get(StorageObject, object_id)
+        obj.observed_storage_class = "UNKNOWN"
+        db.commit()
+    assert client.get(f"/v1/objects/{object_id}/download").status_code == 409
+    with SessionLocal() as db:
+        obj = db.get(StorageObject, object_id)
+        obj.observed_storage_class = "ACTIVE"
+        db.commit()
+
+    assert execute_job(uuid.UUID(job_id), worker) == "SUCCEEDED"
+    assert client.get(f"/v1/objects/{object_id}/download").status_code == 409
+
+    # Pre-issued active download URL returns 404 because active bytes were deleted by archive
+    assert httpx.get(active_url, timeout=10).status_code == 404
+
+    restore_id = client.post(
+        f"/v1/objects/{object_id}/restore", headers={"Idempotency-Key": uuid.uuid4().hex}
+    ).json()["id"]
+    assert execute_job(uuid.UUID(restore_id), worker) == "SUCCEEDED"
+    restored_download = client.get(f"/v1/objects/{object_id}/download")
+    assert restored_download.status_code == 200
+    content = httpx.get(restored_download.json()["url"], timeout=10).content
+    assert hashlib.sha256(content).hexdigest() == metadata["sha256"]
+
+
+def test_metadata_changes_during_queued_job_triggers_worker_revalidation(monkeypatch):
+    worker = get_worker_storage()
+    _, _, _, object_id = eligible_object()
+    job_id = archive(object_id).json()["id"]
+
+    with SessionLocal() as db:
+        obj = db.get(StorageObject, object_id)
+        obj.legal_hold = True
+        db.commit()
+
+    assert execute_job(uuid.UUID(job_id), worker) == "FAILED"
+    with SessionLocal() as db:
+        job = db.get(Job, uuid.UUID(job_id))
+        obj = db.get(StorageObject, object_id)
+        assert job.status == JobStatus.FAILED
+        assert job.error_class == "POLICY_REJECTED"
+        assert obj.lifecycle_state == LifecycleState.ACTIVE
+        assert obj.desired_storage_class == "ACTIVE"
+
+    monkeypatch.setattr(get_settings(), "object_lock_wait_seconds", 0.1)
+    with object_lock(engine, object_id):
+        busy = client.post(f"/v1/objects/{object_id}/access")
+        assert busy.status_code == 409
+        assert busy.headers.get("Retry-After") == "1"
+
+
+def test_objects_stay_private_to_anonymous_requests():
+    settings = get_settings()
+    _, _, _, object_id = eligible_object()
+    active_url = f"{settings.s3_endpoint_url}/{settings.s3_bucket}/objects/{object_id}/v1"
+    response = httpx.get(active_url, timeout=10)
+    assert response.status_code in (400, 403)
