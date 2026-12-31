@@ -65,10 +65,13 @@ services:
       MINIO_APP_PASSWORD: ${MINIO_APP_PASSWORD:-local-app-password}
       MINIO_WORKER_USER: ${MINIO_WORKER_USER:-lifecycle-worker}
       MINIO_WORKER_PASSWORD: ${MINIO_WORKER_PASSWORD:-local-worker-password}
+      MINIO_RECONCILER_USER: ${MINIO_RECONCILER_USER:-lifecycle-reconciler}
+      MINIO_RECONCILER_PASSWORD: ${MINIO_RECONCILER_PASSWORD:-local-reconciler-password}
     volumes:
       - ./docker/minio-init.sh:/bootstrap/init.sh:ro
       - ./docker/minio-policy.json:/bootstrap/policy.json:ro
       - ./docker/minio-worker-policy.json:/bootstrap/worker-policy.json:ro
+      - ./docker/minio-reconciler-policy.json:/bootstrap/reconciler-policy.json:ro
     entrypoint: ["/bin/sh", "/bootstrap/init.sh"]
 
   api:
@@ -130,6 +133,27 @@ services:
         condition: service_completed_successfully
     stop_grace_period: 60s
     command: ["python", "-m", "app.tasks.lifecycle", "run"]
+
+  reconciler:
+    profiles: ["ops"]
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-lifecycle}:${POSTGRES_PASSWORD:-lifecycle}@postgres:5432/${POSTGRES_DB:-lifecycle}
+      REDIS_URL: redis://redis:6379/0
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      WAIT_FOR_DEPS: "true"
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_BUCKET: lifecycle-dev
+      S3_STAGING_BUCKET: lifecycle-staging
+      S3_ARCHIVE_BUCKET: lifecycle-archive
+      RECONCILER_AWS_ACCESS_KEY_ID: ${MINIO_RECONCILER_USER:-lifecycle-reconciler}
+      RECONCILER_AWS_SECRET_ACCESS_KEY: ${MINIO_RECONCILER_PASSWORD:-local-reconciler-password}
+    depends_on:
+      api:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    command: ["python", "-m", "app.reconcile", "run"]
 
   worker:
     profiles: ["legacy-worker"]

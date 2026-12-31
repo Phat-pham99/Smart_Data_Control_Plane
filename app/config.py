@@ -46,11 +46,16 @@ class Settings(BaseSettings):
 
     worker_aws_access_key_id: str | None = None
     worker_aws_secret_access_key: str | None = None
+    reconciler_aws_access_key_id: str | None = None
+    reconciler_aws_secret_access_key: str | None = None
     poll_batch_size: int = Field(default=20, ge=1, le=500)
     poll_interval_seconds: float = Field(default=2, ge=0.1, le=300)
     retry_base_seconds: float = Field(default=2, ge=0.1, le=300)
     retry_cap_seconds: float = Field(default=60, ge=1, le=3600)
     retry_jitter_ratio: float = Field(default=0.25, ge=0, le=1)
+    reconcile_batch_size: int = Field(default=50, ge=1, le=500)
+    reconcile_grace_seconds: int = Field(default=900, ge=0, le=86400)
+    reconcile_stuck_seconds: int = Field(default=300, ge=1, le=86400)
 
     notification_channel: str = Field(
         default="lifecycle:jobs:v1", min_length=1, max_length=128, pattern=r"^[A-Za-z0-9:._-]+$"

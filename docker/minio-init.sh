@@ -11,3 +11,6 @@ mc admin policy attach local lifecycle-app --user "$MINIO_APP_USER"
 mc admin user add local "$MINIO_WORKER_USER" "$MINIO_WORKER_PASSWORD" >/dev/null
 mc admin policy create local lifecycle-worker /bootstrap/worker-policy.json
 mc admin policy attach local lifecycle-worker --user "$MINIO_WORKER_USER"
+mc admin user add local "$MINIO_RECONCILER_USER" "$MINIO_RECONCILER_PASSWORD" >/dev/null
+mc admin policy create local lifecycle-reconciler /bootstrap/reconciler-policy.json
+mc admin policy attach local lifecycle-reconciler --user "$MINIO_RECONCILER_USER"

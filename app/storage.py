@@ -129,6 +129,33 @@ class ObjectStorage:
     def delete(self, bucket, key):
         self.client.delete_object(Bucket=bucket, Key=key)
 
+    def list_page(
+        self,
+        bucket: str,
+        limit: int,
+        continuation_token: str | None = None,
+        prefix: str = "",
+    ) -> dict:
+        """Return one bounded page of bucket keys without loading the whole namespace."""
+
+        params: dict[str, object] = {"Bucket": bucket, "MaxKeys": limit}
+        if prefix:
+            params["Prefix"] = prefix
+        if continuation_token:
+            params["ContinuationToken"] = continuation_token
+        response = self.client.list_objects_v2(**params)
+        items = [
+            {
+                "key": row["Key"],
+                "size": row["Size"],
+                "etag": row["ETag"],
+                "last_modified": row["LastModified"],
+            }
+            for row in response.get("Contents", [])
+        ]
+        next_token = response.get("NextContinuationToken") if response.get("IsTruncated") else None
+        return {"items": items, "next_token": next_token}
+
     def download_url(self, obj):
         response = self.client.head_object(Bucket=obj.bucket, Key=obj.key)
         if response["ContentLength"] != obj.size_bytes:
@@ -156,6 +183,20 @@ def get_worker_storage():
         raise RuntimeError("Worker storage credentials are not configured")
     if key_id == settings.aws_access_key_id:
         raise RuntimeError("Worker must not reuse the API storage credentials")
+    return ObjectStorage(settings, key_id, secret)
+
+
+@lru_cache
+def get_reconciler_storage():
+    """Reconciler client; refuses to run without its own dedicated least-privilege credentials."""
+
+    settings = get_settings()
+    key_id = settings.reconciler_aws_access_key_id
+    secret = settings.reconciler_aws_secret_access_key
+    if not key_id or not secret:
+        raise RuntimeError("Reconciler storage credentials are not configured")
+    if key_id in {settings.aws_access_key_id, settings.worker_aws_access_key_id}:
+        raise RuntimeError("Reconciler must not reuse the API or worker storage credentials")
     return ObjectStorage(settings, key_id, secret)
 
 
