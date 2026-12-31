@@ -26,6 +26,34 @@ class LifecycleState(StrEnum):
     RESTORING = "RESTORING"
     RESTORED = "RESTORED"
     FAILED = "FAILED"
+    MISSING = "MISSING"
+    DRIFTED = "DRIFTED"
+
+
+class FindingType(StrEnum):
+    """Discrepancy categories persisted by catalog and storage reconciliation."""
+
+    MISSING_ACTIVE_COPY = "MISSING_ACTIVE_COPY"
+    MISSING_ARCHIVE_COPY = "MISSING_ARCHIVE_COPY"
+    CORRUPT_ACTIVE_COPY = "CORRUPT_ACTIVE_COPY"
+    CORRUPT_ARCHIVE_COPY = "CORRUPT_ARCHIVE_COPY"
+    UNEXPECTED_REPLICA = "UNEXPECTED_REPLICA"
+    UNFINALIZED_UPLOAD = "UNFINALIZED_UPLOAD"
+    STALE_STAGING_UPLOAD = "STALE_STAGING_UPLOAD"
+    STUCK_OPERATION = "STUCK_OPERATION"
+    ORPHAN_STORAGE_OBJECT = "ORPHAN_STORAGE_OBJECT"
+
+
+class FindingSeverity(StrEnum):
+    CRITICAL = "CRITICAL"
+    HIGH = "HIGH"
+    WARNING = "WARNING"
+    INFO = "INFO"
+
+
+class FindingStatus(StrEnum):
+    OPEN = "OPEN"
+    RESOLVED = "RESOLVED"
 
 
 class JobType(StrEnum):
@@ -60,25 +88,64 @@ RESTORE_REQUIRED_STATES: frozenset[LifecycleState] = frozenset({LifecycleState.A
 ALLOWED_TRANSITIONS: dict[LifecycleState, frozenset[LifecycleState]] = {
     LifecycleState.INGESTING: frozenset({LifecycleState.ACTIVE, LifecycleState.FAILED}),
     LifecycleState.CREATED: frozenset({LifecycleState.ACTIVE, LifecycleState.FAILED}),
-    LifecycleState.ACTIVE: frozenset({LifecycleState.ARCHIVE_REQUESTED, LifecycleState.FAILED}),
+    LifecycleState.ACTIVE: frozenset(
+        {
+            LifecycleState.ARCHIVE_REQUESTED,
+            LifecycleState.FAILED,
+            LifecycleState.MISSING,
+            LifecycleState.DRIFTED,
+        }
+    ),
     LifecycleState.ARCHIVE_REQUESTED: frozenset(
         {LifecycleState.ARCHIVING, LifecycleState.ACTIVE, LifecycleState.FAILED}
     ),
     LifecycleState.ARCHIVING: frozenset(
         {LifecycleState.ARCHIVED, LifecycleState.ACTIVE, LifecycleState.FAILED}
     ),
-    LifecycleState.ARCHIVED: frozenset({LifecycleState.RESTORE_REQUESTED, LifecycleState.FAILED}),
+    LifecycleState.ARCHIVED: frozenset(
+        {
+            LifecycleState.RESTORE_REQUESTED,
+            LifecycleState.FAILED,
+            LifecycleState.MISSING,
+            LifecycleState.DRIFTED,
+        }
+    ),
     LifecycleState.RESTORE_REQUESTED: frozenset(
         {LifecycleState.RESTORING, LifecycleState.ARCHIVED, LifecycleState.FAILED}
     ),
     LifecycleState.RESTORING: frozenset(
         {LifecycleState.ACTIVE, LifecycleState.ARCHIVED, LifecycleState.FAILED}
     ),
-    LifecycleState.RESTORED: frozenset({LifecycleState.ACTIVE, LifecycleState.FAILED}),
+    LifecycleState.RESTORED: frozenset(
+        {
+            LifecycleState.ACTIVE,
+            LifecycleState.FAILED,
+            LifecycleState.MISSING,
+            LifecycleState.DRIFTED,
+        }
+    ),
     LifecycleState.FAILED: frozenset(
         {
             LifecycleState.ARCHIVE_REQUESTED,
             LifecycleState.RESTORE_REQUESTED,
+            LifecycleState.MISSING,
+            LifecycleState.DRIFTED,
+        }
+    ),
+    LifecycleState.MISSING: frozenset(
+        {
+            LifecycleState.ACTIVE,
+            LifecycleState.ARCHIVED,
+            LifecycleState.DRIFTED,
+            LifecycleState.FAILED,
+        }
+    ),
+    LifecycleState.DRIFTED: frozenset(
+        {
+            LifecycleState.ACTIVE,
+            LifecycleState.ARCHIVED,
+            LifecycleState.MISSING,
+            LifecycleState.FAILED,
         }
     ),
 }

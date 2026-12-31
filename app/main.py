@@ -14,6 +14,7 @@ from app.db.session import engine
 from app.lifecycle import router as lifecycle_router
 from app.objects import router as objects_router
 from app.ownership import ObjectBusy, OwnershipLost
+from app.reconcile import router as reconcile_router
 from app.storage import get_storage
 
 settings = get_settings()
@@ -36,6 +37,7 @@ app = FastAPI(
 
 app.include_router(objects_router)
 app.include_router(lifecycle_router)
+app.include_router(reconcile_router)
 
 
 @app.exception_handler(ObjectBusy)

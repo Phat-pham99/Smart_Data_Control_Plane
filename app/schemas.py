@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
@@ -153,3 +153,32 @@ class JobView(BaseModel):
             retry_of_job_id=job.retry_of_job_id,
             replaced_by_job_id=replaced_by,
         )
+
+
+class FindingView(BaseModel):
+    """Persisted reconciliation finding without credentials or signed URLs."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    finding_type: str
+    severity: str
+    status: str
+    object_id: UUID | None
+    job_id: UUID | None
+    bucket: str | None
+    storage_key: str | None
+    evidence: dict[str, Any]
+    first_seen_at: datetime
+    last_seen_at: datetime
+    seen_count: int
+    resolved_at: datetime | None
+    resolution: str | None
+    repair_action: str | None
+    repair_job_id: UUID | None
+    details: dict[str, Any] | None
+
+
+class FindingPage(BaseModel):
+    items: list[FindingView]
+    next_cursor: str | None
